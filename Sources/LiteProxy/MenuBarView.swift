@@ -123,27 +123,22 @@ struct MenuBarView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(store.profiles) { profile in
-                                Button {
-                                    store.selectProfile(profile)
-                                } label: {
-                                    HStack {
-                                        Image(systemName: store.selectedProfile?.id == profile.id ? "checkmark.circle.fill" : "circle")
-                                            .foregroundStyle(store.selectedProfile?.id == profile.id ? Color.accentColor : Color.secondary)
-                                        Text(profile.name)
-                                            .lineLimit(1)
-                                        Spacer()
-                                    }
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .font(.callout)
+                    Picker("", selection: Binding(
+                        get: { store.selectedProfile },
+                        set: { newProfile in
+                            if let p = newProfile, p.id != store.selectedProfile?.id {
+                                store.selectProfile(p)
                             }
                         }
+                    )) {
+                        ForEach(store.profiles) { profile in
+                            let suffix = store.subscriptions[profile.filename] != nil ? " [SUB]" : ""
+                            Text("\(profile.name)\(suffix)").tag(Optional(profile))
+                        }
                     }
-                    .frame(maxHeight: 110)
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .controlSize(.small)
                 }
             }
 
