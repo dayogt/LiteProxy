@@ -13,10 +13,21 @@ struct UnlockResult: Identifiable, Sendable {
     let state: UnlockState
 }
 
+struct IPCleanReport: Sendable {
+    /// 0...100, higher is cleaner
+    let score: Int
+    let grade: String
+    let ipType: String
+    let asn: String
+    let riskTags: [String]
+    let abuserScore: String?
+}
+
 struct ExitInfo: Sendable {
     let ip: String
     let location: String
     let org: String
+    let cleanReport: IPCleanReport?
 }
 
 enum UnlockTester {
@@ -91,7 +102,106 @@ enum UnlockTester {
         let country = json["country"] as? String ?? ""
         let org = json["org"] as? String ?? ""
         let loc = [country, city].filter { !$0.isEmpty }.joined(separator: " · ")
-        return ExitInfo(ip: ip, location: loc, org: org)
+        let clean = await checkIPCleanScore(session, ip: ip, fallbackOrg: org)
+        return ExitInfo(ip: ip, location: loc, org: org, cleanReport: clean)
+    }
+
+    private static func checkIPCleanScore(_ session: URLSession, ip: String, fallbackOrg: String) async -> IPCleanReport? {
+        guard ip != "-",
+              let (code, body, _) = await fetch(session, urlStr: "https://api.ipapi.is/?q=\(ip)"),
+              code == 200,
+              let data = body.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+
+        let isDatacenter = json["is_datacenter"] as? Bool ?? false
+        let isVPN = json["is_vpn"] as? Bool ?? false
+        let isProxy = json["is_proxy"] as? Bool ?? false
+        let isTor = json["is_tor"] as? Bool ?? false
+        let isAbuser = json["is_abuser"] as? Bool ?? false
+        let isMobile = json["is_mobile"] as? Bool ?? false
+
+        let asnDict = json["asn"] as? [String: Any]
+        let companyDict = json["company"] as? [String: Any]
+        let asnNum = (asnDict?["asn"] as? Int).map { "AS\($0)" } ?? ""
+        let asnOrg = (asnDict?["org"] as? String) ?? fallbackOrg
+        let asnType = (asnDict?["type"] as? String)?.lowercased()
+            ?? (companyDict?["type"] as? String)?.lowercased()
+            ?? ""
+        let abuserStr = (asnDict?["abuser_score"] as? String) ?? (companyDict?["abuser_score"] as? String)
+
+        var score = 100
+        var tags: [String] = []
+
+        if isTor {
+            score -= 45
+            tags.append("Tor")
+        }
+        if isAbuser {
+            score -= 35
+            tags.append(tr("滥用记录", "Abuser"))
+        }
+        if isProxy {
+            score -= 20
+            tags.append("Proxy")
+        }
+        if isVPN {
+            score -= 15
+            tags.append("VPN")
+        }
+        if isDatacenter || asnType == "hosting" {
+            score -= 15
+            tags.append(tr("机房", "Datacenter"))
+        }
+
+        if let abuser = abuserStr?.lowercased() {
+            if abuser.contains("very high") {
+                score -= 30
+            } else if abuser.contains("high") {
+                score -= 20
+            } else if abuser.contains("elevated") {
+                score -= 12
+            } else if abuser.contains("low") && !abuser.contains("very low") {
+                score -= 5
+            }
+        }
+
+        score = max(0, min(100, score))
+
+        let ipType: String
+        if isMobile {
+            ipType = tr("移动网络", "Mobile")
+        } else if isDatacenter || asnType == "hosting" {
+            ipType = tr("机房 IP", "Hosting/DC")
+        } else if asnType == "isp" || (!isDatacenter && !isVPN && !isProxy) {
+            ipType = tr("住宅/ISP", "Residential/ISP")
+        } else if asnType == "business" {
+            ipType = tr("商业宽带", "Business")
+        } else {
+            ipType = asnType.isEmpty ? tr("未知", "Unknown") : asnType.uppercased()
+        }
+
+        let grade: String
+        if score >= 85 {
+            grade = tr("极佳", "Clean")
+        } else if score >= 70 {
+            grade = tr("良好", "Good")
+        } else if score >= 50 {
+            grade = tr("一般", "Moderate")
+        } else {
+            grade = tr("高风险", "Risky")
+        }
+
+        let asnLabel = [asnNum, asnOrg].filter { !$0.isEmpty }.joined(separator: " ")
+        return IPCleanReport(
+            score: score,
+            grade: grade,
+            ipType: ipType,
+            asn: asnLabel,
+            riskTags: tags,
+            abuserScore: abuserStr
+        )
     }
 
     private static func checkChatGPT(_ session: URLSession) async -> UnlockResult {

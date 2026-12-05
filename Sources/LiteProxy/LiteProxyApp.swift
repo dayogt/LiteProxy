@@ -16,7 +16,13 @@ struct LiteProxyApp: App {
         MenuBarExtra {
             MenuBarView(store: store)
         } label: {
-            Image(systemName: store.isRunning ? "bolt.shield.fill" : "bolt.shield")
+            HStack(spacing: 4) {
+                Image(systemName: store.isRunning ? "bolt.shield.fill" : "bolt.shield")
+                if store.showSpeedInMenuBar && store.isRunning {
+                    Text("↓\(formatSpeed(store.traffic.down))")
+                        .font(.system(size: 11, design: .monospaced))
+                }
+            }
         }
         .menuBarExtraStyle(.window)
 

@@ -1,6 +1,36 @@
 import AppKit
 import SwiftUI
 
+private enum DashboardTab: String, CaseIterable, Identifiable {
+    case nodes
+    case profiles
+    case rules
+    case connections
+    case settings
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .nodes: return tr("节点", "Nodes")
+        case .profiles: return tr("配置 / YAML", "Profiles")
+        case .rules: return tr("规则", "Rules")
+        case .connections: return tr("连接", "Connections")
+        case .settings: return tr("设置", "Settings")
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .nodes: return "globe"
+        case .profiles: return "doc.text"
+        case .rules: return "list.bullet.rectangle"
+        case .connections: return "point.3.connected.trianglepath.dotted"
+        case .settings: return "gearshape"
+        }
+    }
+}
+
 private struct NodeRow: Identifiable {
     let id: String
     let name: String
@@ -8,9 +38,7 @@ private struct NodeRow: Identifiable {
     let udp: Bool
     let isActive: Bool
     let alive: Bool
-    /// nil = untested, -1 = timeout, >0 = ms
     let delay: Int?
-    /// nil = untested, -1 = failed, >0 = bytes/sec
     let testedSpeed: Double?
     let liveUp: Int64
     let liveDown: Int64
@@ -19,7 +47,6 @@ private struct NodeRow: Identifiable {
     let isTestingSpeed: Bool
     let targetGroup: String?
 
-    /// Lower is better for ascending sort: 0 active, 1 ok, 2 untested, 3 timeout/dead
     var statusRank: Int {
         if isActive { return 0 }
         if let d = delay {
@@ -28,14 +55,12 @@ private struct NodeRow: Identifiable {
         return alive ? 2 : 3
     }
 
-    /// Ascending puts lowest positive ms first, untested/timeout at bottom
     var delaySortValue: Int {
         if let d = delay, d > 0 { return d }
         if delay == -1 { return Int.max - 1 }
         return Int.max
     }
 
-    /// Descending puts fastest download first; untested/failed at bottom
     var testedSpeedSortValue: Double {
         if let s = testedSpeed, s > 0 { return s }
         if testedSpeed == -1 { return -1 }
@@ -50,6 +75,7 @@ private struct NodeRow: Identifiable {
 struct DashboardView: View {
     @ObservedObject var store: ProxyStore
 
+    @State private var activeTab: DashboardTab = .nodes
     @State private var selectedGroupID: String = "__ALL__"
     @State private var searchText: String = ""
     @State private var selectedRowID: String?
@@ -122,17 +148,49 @@ struct DashboardView: View {
 
     var body: some View {
         let _ = store.language
-        VStack(spacing: 0) {
-            topBar
-            Divider()
-            HSplitView {
-                sidebar
-                    .frame(minWidth: 210, idealWidth: 235, maxWidth: 280)
-                mainPane
-                    .frame(minWidth: 560, maxWidth: .infinity, maxHeight: .infinity)
+        ZStack(alignment: .bottom) {
+            VStack(spacing: 0) {
+                topBar
+                Divider()
+                tabBar
+                Divider()
+
+                switch activeTab {
+                case .nodes:
+                    HSplitView {
+                        sidebar
+                            .frame(minWidth: 225, idealWidth: 245, maxWidth: 290)
+                        mainPane
+                            .frame(minWidth: 560, maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                case .profiles:
+                    ProfilesEditorView(store: store)
+                case .rules:
+                    RulesView(store: store)
+                case .connections:
+                    ConnectionsView(store: store)
+                case .settings:
+                    SettingsView(store: store)
+                }
+            }
+
+            if let toast = store.toastMessage {
+                Text(toast)
+                    .font(.caption.bold())
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(.ultraThinMaterial)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(Color.accentColor.opacity(0.4), lineWidth: 1)
+                    )
+                    .cornerRadius(8)
+                    .shadow(radius: 4)
+                    .padding(.bottom, 14)
+                    .transition(.opacity)
             }
         }
-        .frame(minWidth: 820, minHeight: 540)
+        .frame(minWidth: 860, minHeight: 580)
         .onAppear {
             Task { await store.refreshAll() }
         }
@@ -141,8 +199,8 @@ struct DashboardView: View {
     // MARK: - Top Bar
 
     private var topBar: some View {
-        HStack(spacing: 12) {
-            HStack(spacing: 8) {
+        HStack(spacing: 10) {
+            HStack(spacing: 7) {
                 Circle()
                     .fill(store.isRunning ? Color.green : Color.gray.opacity(0.5))
                     .frame(width: 10, height: 10)
@@ -152,6 +210,7 @@ struct DashboardView: View {
                     Text(store.statusMessage)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
             }
 
@@ -198,12 +257,12 @@ struct DashboardView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(width: 165)
+            .frame(width: 155)
 
             Spacer()
 
             if store.isRunning {
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Text("↓ \(formatSpeed(store.traffic.down))")
                         .font(.system(.caption, design: .monospaced))
                         .lineLimit(1)
@@ -216,6 +275,15 @@ struct DashboardView: View {
                 }
             }
 
+            Button {
+                store.copyTerminalProxyCommand()
+            } label: {
+                Image(systemName: "terminal")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help(tr("复制终端代理命令", "Copy Terminal Proxy Env"))
+
             Picker("", selection: Binding(
                 get: { store.language },
                 set: { store.setLanguage($0) }
@@ -226,25 +294,67 @@ struct DashboardView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(width: 120)
+            .frame(width: 118)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.vertical, 9)
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
-    // MARK: - Sidebar
+    // MARK: - Tab Bar
+
+    private var tabBar: some View {
+        HStack(spacing: 6) {
+            ForEach(DashboardTab.allCases) { tab in
+                Button {
+                    activeTab = tab
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: tab.icon)
+                            .font(.caption)
+                        Text(tab.label)
+                            .font(.callout)
+                        if tab == .connections && !store.activeConnections.isEmpty {
+                            Text("\(store.activeConnections.count)")
+                                .font(.system(size: 10, design: .monospaced))
+                                .padding(.horizontal, 4)
+                                .background(Color.secondary.opacity(0.2))
+                                .cornerRadius(4)
+                        } else if tab == .rules && !store.userRules.isEmpty {
+                            Text("\(store.userRules.filter { $0.enabled }.count)")
+                                .font(.system(size: 10, design: .monospaced))
+                                .padding(.horizontal, 4)
+                                .background(Color.secondary.opacity(0.2))
+                                .cornerRadius(4)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(activeTab == tab ? Color.accentColor.opacity(0.16) : Color.clear)
+                    .foregroundStyle(activeTab == tab ? Color.accentColor : Color.primary)
+                    .cornerRadius(6)
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.5))
+    }
+
+    // MARK: - Sidebar (Nodes Tab)
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Profiles
+            // Profiles quick picker
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text(tr("配置文件", "Profiles"))
                         .font(.caption.bold())
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button(tr("导入", "Import")) { store.importProfile() }
+                    Button(tr("编辑", "Edit")) { activeTab = .profiles }
                         .buttonStyle(.borderless)
                         .font(.caption)
                     Button(tr("目录", "Folder")) { store.openProfilesFolder() }
@@ -319,10 +429,10 @@ struct DashboardView: View {
 
             Divider()
 
-            // Unlock Test
+            // IP Clean Score & Unlock Test
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text(tr("流媒体 / AI 解锁", "Unlock Test"))
+                    Text(tr("IP 纯净度 / 解锁检测", "IP Clean Score / Unlock"))
                         .font(.caption.bold())
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -341,10 +451,47 @@ struct DashboardView: View {
                 }
 
                 if let exit = store.exitInfo {
-                    Text("\(exit.ip) · \(exit.location)")
-                        .font(.system(.caption2, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("\(exit.ip) · \(exit.location)")
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+
+                        if let clean = exit.cleanReport {
+                            HStack(spacing: 6) {
+                                Text(tr("纯净度", "Clean"))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Text("\(clean.score)/100 · \(clean.grade)")
+                                    .font(.system(.caption2, design: .monospaced).bold())
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(cleanColor(clean.score).opacity(0.18))
+                                    .foregroundStyle(cleanColor(clean.score))
+                                    .cornerRadius(4)
+                                Spacer()
+                                Text(clean.ipType)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            if !clean.riskTags.isEmpty {
+                                Text(clean.riskTags.joined(separator: " · "))
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.orange)
+                                    .lineLimit(1)
+                            }
+                            if !clean.asn.isEmpty {
+                                Text(clean.asn)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    .padding(6)
+                    .background(Color.secondary.opacity(0.08))
+                    .cornerRadius(6)
                 }
 
                 if !store.unlockResults.isEmpty {
@@ -399,7 +546,6 @@ struct DashboardView: View {
                 Divider()
             }
 
-            // Action Toolbar
             HStack(spacing: 8) {
                 HStack(spacing: 4) {
                     Image(systemName: "magnifyingglass")
@@ -653,6 +799,12 @@ struct DashboardView: View {
                 }
             }
         }
+    }
+
+    private func cleanColor(_ score: Int) -> Color {
+        if score >= 85 { return .green }
+        if score >= 65 { return .orange }
+        return .red
     }
 
     private func statusColor(for row: NodeRow) -> Color {

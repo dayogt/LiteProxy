@@ -20,11 +20,16 @@ struct NodeInfo: Identifiable, Sendable {
     var id: String { name }
 }
 
-struct ConnectionSample: Sendable {
+struct ConnectionSample: Identifiable, Sendable {
     let id: String
     let up: Int64
     let down: Int64
     let node: String
+    let host: String
+    let network: String
+    let rule: String
+    let chains: [String]
+    let process: String
 }
 
 struct TrafficStats: Sendable {
@@ -208,9 +213,48 @@ final class MihomoAPI: Sendable {
             guard let id = c["id"] as? String else { return nil }
             let up = (c["upload"] as? NSNumber)?.int64Value ?? 0
             let down = (c["download"] as? NSNumber)?.int64Value ?? 0
-            let node = (c["chains"] as? [String])?.first ?? "DIRECT"
-            return ConnectionSample(id: id, up: up, down: down, node: node)
+            let chains = c["chains"] as? [String] ?? []
+            let node = chains.first ?? "DIRECT"
+            let meta = c["metadata"] as? [String: Any] ?? [:]
+            let rawHost = (meta["host"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                ?? (meta["destinationIP"] as? String)
+                ?? "-"
+            let port = meta["destinationPort"] as? String ?? ""
+            let host = port.isEmpty ? rawHost : "\(rawHost):\(port)"
+            let network = (meta["network"] as? String ?? "tcp").uppercased()
+            let ruleType = c["rule"] as? String ?? ""
+            let rulePayload = c["rulePayload"] as? String ?? ""
+            let rule = rulePayload.isEmpty ? ruleType : "\(ruleType) (\(rulePayload))"
+            let process = meta["process"] as? String ?? ""
+            return ConnectionSample(
+                id: id,
+                up: up,
+                down: down,
+                node: node,
+                host: host,
+                network: network,
+                rule: rule,
+                chains: chains,
+                process: process
+            )
         }
+    }
+
+    func closeConnection(id: String) async {
+        _ = try? await URLSession.shared.data(for: makeRequest("connections/\(enc(id))", method: "DELETE"))
+    }
+
+    func closeAllConnections() async {
+        _ = try? await URLSession.shared.data(for: makeRequest("connections", method: "DELETE"))
+    }
+
+    func fetchVersion() async -> String? {
+        guard let (data, resp) = try? await URLSession.shared.data(for: makeRequest("version")),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return json["version"] as? String
     }
 
     func setMode(_ mode: ProxyMode) async throws {

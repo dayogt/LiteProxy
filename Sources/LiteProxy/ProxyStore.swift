@@ -1,10 +1,12 @@
 import AppKit
 import Foundation
+import ServiceManagement
 import SwiftUI
 
 struct ProfileItem: Identifiable, Hashable, Sendable {
     let url: URL
     var name: String { url.deletingPathExtension().lastPathComponent }
+    var filename: String { url.lastPathComponent }
     var id: String { url.path }
 }
 
@@ -27,18 +29,32 @@ final class ProxyStore: ObservableObject {
     @Published var isTestingSpeeds = false
     @Published var liveSpeeds: [String: TrafficStats] = [:]
     @Published var activeConnCounts: [String: Int] = [:]
+    @Published var activeConnections: [ConnectionSample] = []
     @Published var traffic = TrafficStats()
     @Published var isTestingUnlock = false
     @Published var exitInfo: ExitInfo?
     @Published var unlockResults: [UnlockResult] = []
     @Published var statusMessage: String = tr("未启动", "Stopped")
     @Published var errorMessage: String?
+    @Published var toastMessage: String?
+
+    // User rules, bypass domains, subscriptions, settings
+    @Published var userRules: [UserRule] = []
+    @Published var bypassDomains: [String] = UserConfigStore.defaultBypassDomains
+    @Published var subscriptions: [String: SubscriptionMeta] = [:]
+    @Published var isUpdatingSubscription = false
+    @Published var mihomoVersion: String?
+    @Published var launchAtLogin = false
+    @Published var showSpeedInMenuBar = false
 
     let workDir: URL
     let profilesDir: URL
     let binDir: URL
     let runtimeConfigURL: URL
     let logFileURL: URL
+    let userRulesURL: URL
+    let bypassDomainsURL: URL
+    let subscriptionsURL: URL
 
     private let controllerPort = 19090
     private let apiSecret: String
@@ -47,9 +63,15 @@ final class ProxyStore: ObservableObject {
     private var trafficTask: Task<Void, Never>?
     private var connectionsTask: Task<Void, Never>?
     private var speedTestTask: Task<Void, Never>?
-    private var currentMixedPort = 7897
+    private(set) var currentMixedPort = 7897
     private var nodeProviderMap: [String: String] = [:]
     private var globalAllNodes: Set<String> = []
+
+    private enum PrefKey {
+        static let selectedProfile = "liteproxy.selectedProfile"
+        static let mode = "liteproxy.mode"
+        static let showSpeedInMenuBar = "liteproxy.showSpeedInMenuBar"
+    }
 
     init() {
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -58,12 +80,17 @@ final class ProxyStore: ObservableObject {
         self.binDir = workDir.appendingPathComponent("bin", isDirectory: true)
         self.runtimeConfigURL = workDir.appendingPathComponent("runtime.yaml")
         self.logFileURL = workDir.appendingPathComponent("mihomo.log")
+        self.userRulesURL = workDir.appendingPathComponent("user-rules.json")
+        self.bypassDomainsURL = workDir.appendingPathComponent("bypass-domains.json")
+        self.subscriptionsURL = workDir.appendingPathComponent("subscriptions.json")
         self.apiSecret = UUID().uuidString.replacingOccurrences(of: "-", with: "")
         self.api = MihomoAPI(port: controllerPort, secret: apiSecret)
 
         bootstrapWorkspace()
+        loadPersistedState()
         refreshProfiles()
         checkTunAuthorization()
+        refreshLaunchAtLoginStatus()
 
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
@@ -76,11 +103,64 @@ final class ProxyStore: ObservableObject {
         }
     }
 
+    private func loadPersistedState() {
+        let ud = UserDefaults.standard
+        if let rawMode = ud.string(forKey: PrefKey.mode), let m = ProxyMode(rawValue: rawMode) {
+            self.mode = m
+        }
+        self.showSpeedInMenuBar = ud.bool(forKey: PrefKey.showSpeedInMenuBar)
+        self.userRules = UserConfigStore.loadRules(from: userRulesURL)
+        self.bypassDomains = UserConfigStore.loadBypassDomains(from: bypassDomainsURL)
+        self.subscriptions = UserConfigStore.loadSubscriptions(from: subscriptionsURL)
+    }
+
+    func showToast(_ message: String) {
+        toastMessage = message
+        Task {
+            try? await Task.sleep(for: .seconds(2.5))
+            if self.toastMessage == message {
+                self.toastMessage = nil
+            }
+        }
+    }
+
     func setLanguage(_ lang: AppLanguage) {
         UserDefaults.standard.set(lang.rawValue, forKey: AppLanguage.defaultsKey)
         language = lang
         updateRunningStatus()
         objectWillChange.send()
+    }
+
+    func setShowSpeedInMenuBar(_ show: Bool) {
+        showSpeedInMenuBar = show
+        UserDefaults.standard.set(show, forKey: PrefKey.showSpeedInMenuBar)
+    }
+
+    func refreshLaunchAtLoginStatus() {
+        launchAtLogin = (SMAppService.mainApp.status == .enabled)
+    }
+
+    func toggleLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            refreshLaunchAtLoginStatus()
+            showToast(enabled ? tr("已开启开机自启", "Launch at login enabled") : tr("已关闭开机自启", "Launch at login disabled"))
+        } catch {
+            refreshLaunchAtLoginStatus()
+            errorMessage = tr("设置开机自启失败: \(error.localizedDescription)", "Launch at login failed: \(error.localizedDescription)")
+        }
+    }
+
+    func copyTerminalProxyCommand() {
+        let p = currentMixedPort
+        let cmd = "export https_proxy=http://127.0.0.1:\(p) http_proxy=http://127.0.0.1:\(p) all_proxy=socks5://127.0.0.1:\(p)"
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cmd, forType: .string)
+        showToast(tr("已复制终端代理命令 (端口 \(p))", "Copied proxy env (port \(p))"))
     }
 
     private func updateRunningStatus() {
@@ -125,10 +205,19 @@ final class ProxyStore: ObservableObject {
             .sorted { $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending }
             .map { ProfileItem(url: $0) }
         self.profiles = list
-        if selectedProfile == nil || !list.contains(where: { $0.id == selectedProfile?.id }) {
+
+        if let current = selectedProfile, list.contains(where: { $0.id == current.id }) {
+            return
+        }
+        if let savedName = UserDefaults.standard.string(forKey: PrefKey.selectedProfile),
+           let match = list.first(where: { $0.filename == savedName }) {
+            self.selectedProfile = match
+        } else {
             self.selectedProfile = list.first
         }
     }
+
+    // MARK: - Mihomo Binary & TUN Auth
 
     private func isSetuidRoot(_ url: URL) -> Bool {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
@@ -160,7 +249,6 @@ final class ProxyStore: ObservableObject {
             URL(fileURLWithPath: "/opt/homebrew/bin/mihomo")
         ].compactMap { $0 }
 
-        // Prefer a non-setuid binary when TUN is off so normal SIGTERM stops it cleanly
         if !forTun,
            let nonRoot = userCandidates.first(where: { fm.isExecutableFile(atPath: $0.path) && !isSetuidRoot($0) }) {
             return nonRoot
@@ -220,7 +308,6 @@ final class ProxyStore: ObservableObject {
     private func killStaleMihomoIfNeeded() {
         guard hasRunningLiteProxyMihomo() else { return }
 
-        // First try user-level pkill (no password needed for non-TUN instances)
         let pkill = Process()
         pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
         pkill.arguments = ["-f", "/.liteproxy/runtime.yaml"]
@@ -228,7 +315,6 @@ final class ProxyStore: ObservableObject {
         pkill.waitUntilExit()
         Thread.sleep(forTimeInterval: 0.25)
 
-        // If still alive, it's a root-owned setuid (TUN) orphan — stop with admin privileges
         if hasRunningLiteProxyMihomo() {
             let script = "do shell script \"pkill -f /.liteproxy/runtime.yaml || true\" with administrator privileges"
             let osa = Process()
@@ -239,6 +325,8 @@ final class ProxyStore: ObservableObject {
             Thread.sleep(forTimeInterval: 0.35)
         }
     }
+
+    // MARK: - Runtime Config Generation (with User Override Rules)
 
     private func buildRuntimeConfig(from profile: ProfileItem) throws -> Int {
         var text = try String(contentsOf: profile.url, encoding: .utf8)
@@ -293,6 +381,17 @@ final class ProxyStore: ObservableObject {
             text += "\ntun:\n  enable: false\n"
         }
 
+        // Inject enabled user override rules at the top of `rules:`
+        let enabledRules = userRules.filter { $0.enabled && !$0.value.trimmingCharacters(in: .whitespaces).isEmpty }
+        if !enabledRules.isEmpty {
+            let injectedBlock = enabledRules.map { $0.yamlLine }.joined(separator: "\n")
+            if let rulesRange = text.range(of: #"(?m)^rules:[ \t]*$"#, options: .regularExpression) {
+                text.insert(contentsOf: "\n" + injectedBlock, at: rulesRange.upperBound)
+            } else {
+                text += "\nrules:\n\(injectedBlock)\n"
+            }
+        }
+
         // Force mode
         if let modeRange = text.range(of: #"(?m)^mode:[ \t]*\w+"#, options: .regularExpression) {
             text.replaceSubrange(modeRange, with: "mode: \(mode.rawValue)")
@@ -310,6 +409,8 @@ final class ProxyStore: ObservableObject {
         try finalYAML.write(to: runtimeConfigURL, atomically: true, encoding: .utf8)
         return detectedPort
     }
+
+    // MARK: - Core Lifecycle
 
     func start() async {
         guard let profile = selectedProfile else {
@@ -362,7 +463,6 @@ final class ProxyStore: ObservableObject {
             return
         }
 
-        // Wait up to 4 seconds for controller readiness
         var ready = false
         for _ in 0..<20 {
             try? await Task.sleep(for: .milliseconds(200))
@@ -377,9 +477,10 @@ final class ProxyStore: ObservableObject {
             self.isRunning = true
             self.delays = [:]
             self.testedSpeeds = [:]
+            self.mihomoVersion = await api.fetchVersion()
             updateRunningStatus()
             if systemProxyEnabled {
-                SystemProxyManager.enable(port: currentMixedPort)
+                SystemProxyManager.enable(port: currentMixedPort, bypassDomains: bypassDomains)
             }
             await refreshAll()
             if nodes.isEmpty {
@@ -408,6 +509,7 @@ final class ProxyStore: ObservableObject {
         nodes = []
         liveSpeeds = [:]
         activeConnCounts = [:]
+        activeConnections = []
         traffic = TrafficStats()
         statusMessage = tr("已停止", "Stopped")
     }
@@ -448,7 +550,7 @@ final class ProxyStore: ObservableObject {
         systemProxyEnabled = enabled
         if enabled {
             if isRunning {
-                SystemProxyManager.enable(port: currentMixedPort)
+                SystemProxyManager.enable(port: currentMixedPort, bypassDomains: bypassDomains)
                 updateRunningStatus()
             } else {
                 Task { await start() }
@@ -475,6 +577,7 @@ final class ProxyStore: ObservableObject {
 
     func selectProfile(_ profile: ProfileItem) {
         selectedProfile = profile
+        UserDefaults.standard.set(profile.filename, forKey: PrefKey.selectedProfile)
         if isRunning {
             Task { await start() }
         }
@@ -482,12 +585,291 @@ final class ProxyStore: ObservableObject {
 
     func updateMode(_ newMode: ProxyMode) {
         mode = newMode
+        UserDefaults.standard.set(newMode.rawValue, forKey: PrefKey.mode)
         if isRunning {
             Task {
                 try? await api.setMode(newMode)
             }
         }
     }
+
+    // MARK: - Profile Editor, Validation & Subscriptions
+
+    func loadProfileText(_ profile: ProfileItem) -> String {
+        (try? String(contentsOf: profile.url, encoding: .utf8)) ?? ""
+    }
+
+    func validateYAMLText(_ text: String) -> (ok: Bool, message: String) {
+        guard let binURL = locateMihomoBinary(forTun: false) ?? locateMihomoBinary(forTun: true) else {
+            return (true, tr("未找到 mihomo 内核，已跳过校验", "mihomo not found; validation skipped"))
+        }
+        let tmpURL = workDir.appendingPathComponent(".validate-\(UUID().uuidString).yaml")
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+        do {
+            try text.write(to: tmpURL, atomically: true, encoding: .utf8)
+        } catch {
+            return (false, error.localizedDescription)
+        }
+
+        let proc = Process()
+        proc.executableURL = binURL
+        proc.arguments = ["-t", "-d", workDir.path, "-f", tmpURL.path]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let out = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if proc.terminationStatus == 0 {
+                return (true, tr("校验通过", "Validation passed"))
+            }
+            let errLine = out.components(separatedBy: .newlines).last(where: { !$0.isEmpty }) ?? out
+            return (false, errLine)
+        } catch {
+            return (false, error.localizedDescription)
+        }
+    }
+
+    func saveProfileContent(_ profile: ProfileItem, text: String) async -> (ok: Bool, message: String) {
+        let check = validateYAMLText(text)
+        guard check.ok else {
+            return check
+        }
+        do {
+            try text.write(to: profile.url, atomically: true, encoding: .utf8)
+            if isRunning && selectedProfile?.id == profile.id {
+                await start()
+            }
+            showToast(tr("配置已保存并校验通过", "Profile saved & validated"))
+            return (true, tr("已保存", "Saved"))
+        } catch {
+            return (false, error.localizedDescription)
+        }
+    }
+
+    func importSubscription(name: String, urlString: String) async -> (ok: Bool, message: String) {
+        let trimmedURL = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmedURL), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return (false, tr("请输入有效的 http/https 订阅链接", "Please enter a valid http/https URL"))
+        }
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ".yaml", with: "")
+            .replacingOccurrences(of: ".yml", with: "")
+        let fileName = (cleanName.isEmpty ? "subscription-\(Int(Date().timeIntervalSince1970))" : cleanName) + ".yaml"
+
+        isUpdatingSubscription = true
+        defer { isUpdatingSubscription = false }
+
+        guard let (text, userinfoHeader) = await fetchSubscriptionContent(url: url) else {
+            return (false, tr("下载订阅失败，请检查链接或网络", "Failed to download subscription"))
+        }
+        let check = validateYAMLText(text)
+        guard check.ok else {
+            return (false, tr("订阅内容校验失败: \(check.message)", "Invalid YAML: \(check.message)"))
+        }
+
+        let dstURL = profilesDir.appendingPathComponent(fileName)
+        do {
+            try text.write(to: dstURL, atomically: true, encoding: .utf8)
+            let parsed = UserConfigStore.parseSubscriptionUserinfo(userinfoHeader)
+            subscriptions[fileName] = SubscriptionMeta(
+                url: trimmedURL,
+                updatedAt: Date(),
+                upload: parsed.upload,
+                download: parsed.download,
+                total: parsed.total,
+                expire: parsed.expire
+            )
+            UserConfigStore.saveSubscriptions(subscriptions, to: subscriptionsURL)
+            refreshProfiles()
+            if let item = profiles.first(where: { $0.filename == fileName }) {
+                selectProfile(item)
+            }
+            showToast(tr("订阅导入成功", "Subscription imported"))
+            return (true, tr("导入成功", "Imported"))
+        } catch {
+            return (false, error.localizedDescription)
+        }
+    }
+
+    func updateSubscription(for profile: ProfileItem) async -> (ok: Bool, message: String) {
+        guard let meta = subscriptions[profile.filename], let url = URL(string: meta.url) else {
+            return (false, tr("该配置不是远程订阅", "Not a remote subscription"))
+        }
+        isUpdatingSubscription = true
+        defer { isUpdatingSubscription = false }
+
+        guard let (text, userinfoHeader) = await fetchSubscriptionContent(url: url) else {
+            return (false, tr("更新订阅失败", "Subscription update failed"))
+        }
+        let check = validateYAMLText(text)
+        guard check.ok else {
+            return (false, tr("订阅内容校验失败: \(check.message)", "Invalid YAML: \(check.message)"))
+        }
+        do {
+            try text.write(to: profile.url, atomically: true, encoding: .utf8)
+            let parsed = UserConfigStore.parseSubscriptionUserinfo(userinfoHeader)
+            var updated = meta
+            updated.updatedAt = Date()
+            if parsed.upload != nil { updated.upload = parsed.upload }
+            if parsed.download != nil { updated.download = parsed.download }
+            if parsed.total != nil { updated.total = parsed.total }
+            if parsed.expire != nil { updated.expire = parsed.expire }
+            subscriptions[profile.filename] = updated
+            UserConfigStore.saveSubscriptions(subscriptions, to: subscriptionsURL)
+            if isRunning && selectedProfile?.id == profile.id {
+                await start()
+            }
+            showToast(tr("订阅已更新", "Subscription updated"))
+            return (true, tr("更新成功", "Updated"))
+        } catch {
+            return (false, error.localizedDescription)
+        }
+    }
+
+    private func fetchSubscriptionContent(url: URL) async -> (String, String?)? {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        req.setValue("clash-verge/v2.0.0", forHTTPHeaderField: "User-Agent")
+
+        // Try direct first, then fallback through local proxy if running
+        if let (data, resp) = try? await URLSession.shared.data(for: req),
+           let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+           let text = String(data: data, encoding: .utf8), !text.isEmpty {
+            return (text, http.value(forHTTPHeaderField: "Subscription-Userinfo"))
+        }
+
+        if isRunning {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 15
+            cfg.connectionProxyDictionary = [
+                kCFNetworkProxiesHTTPEnable as String: 1,
+                kCFNetworkProxiesHTTPProxy as String: "127.0.0.1",
+                kCFNetworkProxiesHTTPPort as String: currentMixedPort,
+                kCFNetworkProxiesHTTPSEnable as String: 1,
+                kCFNetworkProxiesHTTPSProxy as String: "127.0.0.1",
+                kCFNetworkProxiesHTTPSPort as String: currentMixedPort
+            ]
+            let session = URLSession(configuration: cfg)
+            defer { session.invalidateAndCancel() }
+            if let (data, resp) = try? await session.data(for: req),
+               let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+               let text = String(data: data, encoding: .utf8), !text.isEmpty {
+                return (text, http.value(forHTTPHeaderField: "Subscription-Userinfo"))
+            }
+        }
+        return nil
+    }
+
+    func deleteProfile(_ profile: ProfileItem) {
+        try? FileManager.default.removeItem(at: profile.url)
+        subscriptions.removeValue(forKey: profile.filename)
+        UserConfigStore.saveSubscriptions(subscriptions, to: subscriptionsURL)
+        let wasSelected = (selectedProfile?.id == profile.id)
+        refreshProfiles()
+        if wasSelected && isRunning {
+            if selectedProfile != nil {
+                Task { await start() }
+            } else {
+                stop()
+            }
+        }
+        showToast(tr("已删除配置 \(profile.name)", "Deleted \(profile.name)"))
+    }
+
+    // MARK: - User Override Rules & Bypass Domains
+
+    func addUserRule(type: RuleType, value: String, action: String) {
+        let cleanVal = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanVal.isEmpty else { return }
+        let rule = UserRule(enabled: true, type: type, value: cleanVal, action: action)
+        userRules.insert(rule, at: 0)
+        UserConfigStore.saveRules(userRules, to: userRulesURL)
+        showToast(tr("已添加规则（点击应用生效）", "Rule added (click Apply)"))
+    }
+
+    func toggleUserRule(_ id: UUID) {
+        guard let idx = userRules.firstIndex(where: { $0.id == id }) else { return }
+        userRules[idx].enabled.toggle()
+        UserConfigStore.saveRules(userRules, to: userRulesURL)
+    }
+
+    func deleteUserRule(_ id: UUID) {
+        userRules.removeAll { $0.id == id }
+        UserConfigStore.saveRules(userRules, to: userRulesURL)
+    }
+
+    func moveUserRule(id: UUID, offset: Int) {
+        guard let idx = userRules.firstIndex(where: { $0.id == id }) else { return }
+        let target = idx + offset
+        guard target >= 0 && target < userRules.count else { return }
+        let item = userRules.remove(at: idx)
+        userRules.insert(item, at: target)
+        UserConfigStore.saveRules(userRules, to: userRulesURL)
+    }
+
+    func applyUserRules() {
+        UserConfigStore.saveRules(userRules, to: userRulesURL)
+        if isRunning {
+            Task {
+                await start()
+                showToast(tr("规则已应用并重载内核", "Rules applied & core reloaded"))
+            }
+        } else {
+            showToast(tr("规则已保存", "Rules saved"))
+        }
+    }
+
+    func quickAddRule(hostWithPort: String, action: String) {
+        let host = hostWithPort.components(separatedBy: ":").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !host.isEmpty, host != "-" else { return }
+        let isIP = host.range(of: #"^\d{1,3}(\.\d{1,3}){3}$"#, options: .regularExpression) != nil
+        let ruleType: RuleType = isIP ? .ipCidr : .domainSuffix
+        let val = isIP ? "\(host)/32" : host
+
+        if !userRules.contains(where: { $0.type == ruleType && $0.value.caseInsensitiveCompare(val) == .orderedSame }) {
+            userRules.insert(UserRule(enabled: true, type: ruleType, value: val, action: action), at: 0)
+            UserConfigStore.saveRules(userRules, to: userRulesURL)
+        }
+        if isRunning {
+            Task {
+                await start()
+                showToast(tr("已添加规则: \(val) → \(action)", "Added rule: \(val) → \(action)"))
+            }
+        }
+    }
+
+    func addBypassDomain(_ domain: String) {
+        let clean = domain.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, !bypassDomains.contains(clean) else { return }
+        bypassDomains.append(clean)
+        UserConfigStore.saveBypassDomains(bypassDomains, to: bypassDomainsURL)
+        if isRunning && systemProxyEnabled {
+            SystemProxyManager.enable(port: currentMixedPort, bypassDomains: bypassDomains)
+        }
+    }
+
+    func removeBypassDomain(_ domain: String) {
+        bypassDomains.removeAll { $0 == domain }
+        UserConfigStore.saveBypassDomains(bypassDomains, to: bypassDomainsURL)
+        if isRunning && systemProxyEnabled {
+            SystemProxyManager.enable(port: currentMixedPort, bypassDomains: bypassDomains)
+        }
+    }
+
+    func resetBypassDomains() {
+        bypassDomains = UserConfigStore.defaultBypassDomains
+        UserConfigStore.saveBypassDomains(bypassDomains, to: bypassDomainsURL)
+        if isRunning && systemProxyEnabled {
+            SystemProxyManager.enable(port: currentMixedPort, bypassDomains: bypassDomains)
+        }
+        showToast(tr("已恢复默认绕过列表", "Reset bypass domains to defaults"))
+    }
+
+    // MARK: - Nodes, Delays, Speed Tests & Connections
 
     func refreshAll() async {
         refreshProfiles()
@@ -614,6 +996,21 @@ final class ProxyStore: ObservableObject {
         isTestingSpeeds = false
     }
 
+    func closeConnection(id: String) {
+        Task {
+            await api.closeConnection(id: id)
+            activeConnections.removeAll { $0.id == id }
+        }
+    }
+
+    func closeAllConnections() {
+        Task {
+            await api.closeAllConnections()
+            activeConnections = []
+            showToast(tr("已断开全部连接", "Closed all connections"))
+        }
+    }
+
     func importProfile() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.yaml]
@@ -659,6 +1056,8 @@ final class ProxyStore: ObservableObject {
             self.isTestingUnlock = false
         }
     }
+
+    // MARK: - Live Streams
 
     private func startTrafficStream() {
         trafficTask?.cancel()
@@ -723,6 +1122,7 @@ final class ProxyStore: ObservableObject {
                 prevTime = now
                 self.liveSpeeds = speeds
                 self.activeConnCounts = counts
+                self.activeConnections = samples.sorted { ($0.down + $0.up) > ($1.down + $1.up) }
             }
         }
     }

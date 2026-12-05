@@ -48,3 +48,16 @@ func formatSpeed(_ bytesPerSec: Double) -> String {
         return String(format: "%.2f MB/s", bytesPerSec / (1024.0 * 1024.0))
     }
 }
+
+func formatBytes(_ bytes: Int64) -> String {
+    let b = Double(max(0, bytes))
+    if b < 1024 {
+        return String(format: "%.0f B", b)
+    } else if b < 1024 * 1024 {
+        return String(format: "%.1f KB", b / 1024.0)
+    } else if b < 1024 * 1024 * 1024 {
+        return String(format: "%.1f MB", b / (1024.0 * 1024.0))
+    } else {
+        return String(format: "%.2f GB", b / (1024.0 * 1024.0 * 1024.0))
+    }
+}

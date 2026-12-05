@@ -12,7 +12,7 @@ BIN_PATH="${ROOT_DIR}/build/${APP_NAME}"
 ARCH="$(uname -m)"
 swiftc -O -parse-as-library \
   -target "${ARCH}-apple-macosx13.0" \
-  -framework SwiftUI -framework AppKit -framework UniformTypeIdentifiers \
+  -framework SwiftUI -framework AppKit -framework UniformTypeIdentifiers -framework ServiceManagement \
   "${ROOT_DIR}"/Sources/LiteProxy/*.swift \
   -o "${BIN_PATH}"
 echo "[2/3] Packaging ${APP_BUNDLE}..."
@@ -38,9 +38,9 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>0.2.0</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>2</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>LSUIElement</key>

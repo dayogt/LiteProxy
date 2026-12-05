@@ -226,10 +226,18 @@ struct MenuBarView: View {
                     }
 
                     if let exit = store.exitInfo {
-                        Text("\(tr("出口", "Exit")): \(exit.ip) (\(exit.location))")
-                            .font(.system(.caption2, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        HStack(spacing: 6) {
+                            Text("\(tr("出口", "Exit")): \(exit.ip) (\(exit.location))")
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            if let clean = exit.cleanReport {
+                                Spacer()
+                                Text("\(clean.score)/100")
+                                    .font(.system(.caption2, design: .monospaced).bold())
+                                    .foregroundStyle(clean.score >= 85 ? .green : (clean.score >= 65 ? .orange : .red))
+                            }
+                        }
                     }
 
                     if !store.unlockResults.isEmpty {
@@ -252,7 +260,13 @@ struct MenuBarView: View {
 
             // Footer
             HStack {
-                Button(tr("查看日志", "Logs")) {
+                Button(tr("复制代理", "Copy Env")) {
+                    store.copyTerminalProxyCommand()
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+
+                Button(tr("日志", "Logs")) {
                     store.openLogFile()
                 }
                 .buttonStyle(.borderless)

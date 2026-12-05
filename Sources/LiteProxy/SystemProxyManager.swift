@@ -41,9 +41,10 @@ enum SystemProxyManager {
             }
     }
 
-    static func enable(port: Int) {
+    static func enable(port: Int, bypassDomains: [String] = UserConfigStore.defaultBypassDomains) {
         let services = activeServices()
         let portStr = String(port)
+        let domains = bypassDomains.isEmpty ? UserConfigStore.defaultBypassDomains : bypassDomains
         for svc in services {
             _ = runNetworkSetup(["-setwebproxy", svc, "127.0.0.1", portStr])
             _ = runNetworkSetup(["-setsecurewebproxy", svc, "127.0.0.1", portStr])
@@ -51,7 +52,7 @@ enum SystemProxyManager {
             _ = runNetworkSetup(["-setwebproxystate", svc, "on"])
             _ = runNetworkSetup(["-setsecurewebproxystate", svc, "on"])
             _ = runNetworkSetup(["-setsocksfirewallproxystate", svc, "on"])
-            _ = runNetworkSetup(["-setproxybypassdomains", svc] + bypassDomains)
+            _ = runNetworkSetup(["-setproxybypassdomains", svc] + domains)
         }
     }
 
