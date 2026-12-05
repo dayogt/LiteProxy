@@ -295,6 +295,7 @@ struct MenuBarView: View {
         }
         .padding(12)
         .frame(width: 310)
+        .preferredColorScheme(store.theme.colorScheme)
     }
 
     private func nodeDropdownLabel(_ node: String) -> String {

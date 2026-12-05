@@ -1,4 +1,48 @@
+import AppKit
 import Foundation
+import SwiftUI
+
+enum AppTheme: String, CaseIterable, Identifiable {
+    case system
+    case light
+    case dark
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .system: return tr("跟随系统", "System")
+        case .light: return tr("浅色", "Light")
+        case .dark: return tr("深色", "Dark")
+        }
+    }
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+
+    @MainActor
+    func applyToApp() {
+        switch self {
+        case .system:
+            NSApp?.appearance = nil
+        case .light:
+            NSApp?.appearance = NSAppearance(named: .aqua)
+        case .dark:
+            NSApp?.appearance = NSAppearance(named: .darkAqua)
+        }
+    }
+
+    static let defaultsKey = "appTheme"
+
+    static var current: AppTheme {
+        AppTheme(rawValue: UserDefaults.standard.string(forKey: defaultsKey) ?? "") ?? .system
+    }
+}
 
 enum AppLanguage: String, CaseIterable, Identifiable {
     case system

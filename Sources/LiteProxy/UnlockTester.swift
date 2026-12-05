@@ -107,8 +107,94 @@ enum UnlockTester {
     }
 
     private static func checkIPCleanScore(_ session: URLSession, ip: String, fallbackOrg: String) async -> IPCleanReport? {
-        guard ip != "-",
-              let (code, body, _) = await fetch(session, urlStr: "https://api.ipapi.is/?q=\(ip)"),
+        guard ip != "-" else { return nil }
+
+        // Primary: proxycheck.io HTTPS risk & proxy/VPN/type API (free, no key, valid TLS)
+        if let report = await checkViaProxyCheck(session, ip: ip, fallbackOrg: fallbackOrg) {
+            return report
+        }
+
+        // Secondary: ipapi.is
+        if let report = await checkViaIPApiIs(session, ip: ip, fallbackOrg: fallbackOrg) {
+            return report
+        }
+
+        // Tertiary: heuristic fallback from ipinfo org string so score is always available
+        let lowerOrg = fallbackOrg.lowercased()
+        let isCloud = ["amazon", "aws", "google", "oracle", "digitalocean", "vultr", "linode", "hetzner", "ovh", "cloudflare", "microsoft", "azure", "alibaba", "tencent", "choopa", "m247", "datacamp", "cdn77"].contains { lowerOrg.contains($0) }
+        let score = isCloud ? 65 : 85
+        return IPCleanReport(
+            score: score,
+            grade: gradeLabel(for: score),
+            ipType: isCloud ? tr("机房 IP", "Hosting/DC") : tr("常规网络", "Standard"),
+            asn: fallbackOrg,
+            riskTags: isCloud ? [tr("机房", "Datacenter")] : [],
+            abuserScore: nil
+        )
+    }
+
+    private static func checkViaProxyCheck(_ session: URLSession, ip: String, fallbackOrg: String) async -> IPCleanReport? {
+        guard let (code, body, _) = await fetch(session, urlStr: "https://proxycheck.io/v2/\(ip)?vpn=1&asn=1&risk=1"),
+              code == 200,
+              let data = body.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (root["status"] as? String) == "ok",
+              let info = root[ip] as? [String: Any] else {
+            return nil
+        }
+
+        let risk = (info["risk"] as? NSNumber)?.intValue ?? 0
+        let isProxy = (info["proxy"] as? String)?.lowercased() == "yes"
+        let rawType = (info["type"] as? String) ?? ""
+        let lowerType = rawType.lowercased()
+        let asn = info["asn"] as? String ?? ""
+        let provider = (info["provider"] as? String) ?? (info["organisation"] as? String) ?? fallbackOrg
+
+        let score = max(0, min(100, 100 - risk))
+        var tags: [String] = []
+        if isProxy {
+            if !rawType.isEmpty {
+                tags.append(rawType)
+            } else {
+                tags.append("Proxy")
+            }
+        }
+        if lowerType.contains("hosting") || lowerType.contains("datacenter") {
+            if !tags.contains(where: { $0.lowercased().contains("hosting") }) {
+                tags.append(tr("机房", "Hosting"))
+            }
+        }
+
+        let ipType: String
+        if lowerType.contains("vpn") {
+            ipType = "VPN"
+        } else if lowerType.contains("tor") {
+            ipType = "Tor"
+        } else if lowerType.contains("hosting") || lowerType.contains("datacenter") {
+            ipType = tr("机房 IP", "Hosting/DC")
+        } else if lowerType.contains("wireless") || lowerType.contains("mobile") {
+            ipType = tr("移动网络", "Mobile")
+        } else if lowerType.contains("residential") || (!isProxy && risk < 25) {
+            ipType = tr("住宅/ISP", "Residential/ISP")
+        } else if lowerType.contains("business") {
+            ipType = tr("商业宽带", "Business")
+        } else {
+            ipType = rawType.isEmpty ? tr("常规网络", "Standard") : rawType
+        }
+
+        let asnLabel = [asn, provider].filter { !$0.isEmpty }.joined(separator: " ")
+        return IPCleanReport(
+            score: score,
+            grade: gradeLabel(for: score),
+            ipType: ipType,
+            asn: asnLabel,
+            riskTags: tags,
+            abuserScore: "risk \(risk)%"
+        )
+    }
+
+    private static func checkViaIPApiIs(_ session: URLSession, ip: String, fallbackOrg: String) async -> IPCleanReport? {
+        guard let (code, body, _) = await fetch(session, urlStr: "https://api.ipapi.is/?q=\(ip)"),
               code == 200,
               let data = body.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -134,37 +220,17 @@ enum UnlockTester {
         var score = 100
         var tags: [String] = []
 
-        if isTor {
-            score -= 45
-            tags.append("Tor")
-        }
-        if isAbuser {
-            score -= 35
-            tags.append(tr("滥用记录", "Abuser"))
-        }
-        if isProxy {
-            score -= 20
-            tags.append("Proxy")
-        }
-        if isVPN {
-            score -= 15
-            tags.append("VPN")
-        }
-        if isDatacenter || asnType == "hosting" {
-            score -= 15
-            tags.append(tr("机房", "Datacenter"))
-        }
+        if isTor { score -= 45; tags.append("Tor") }
+        if isAbuser { score -= 35; tags.append(tr("滥用记录", "Abuser")) }
+        if isProxy { score -= 20; tags.append("Proxy") }
+        if isVPN { score -= 15; tags.append("VPN") }
+        if isDatacenter || asnType == "hosting" { score -= 15; tags.append(tr("机房", "Datacenter")) }
 
         if let abuser = abuserStr?.lowercased() {
-            if abuser.contains("very high") {
-                score -= 30
-            } else if abuser.contains("high") {
-                score -= 20
-            } else if abuser.contains("elevated") {
-                score -= 12
-            } else if abuser.contains("low") && !abuser.contains("very low") {
-                score -= 5
-            }
+            if abuser.contains("very high") { score -= 30 }
+            else if abuser.contains("high") { score -= 20 }
+            else if abuser.contains("elevated") { score -= 12 }
+            else if abuser.contains("low") && !abuser.contains("very low") { score -= 5 }
         }
 
         score = max(0, min(100, score))
@@ -182,26 +248,22 @@ enum UnlockTester {
             ipType = asnType.isEmpty ? tr("未知", "Unknown") : asnType.uppercased()
         }
 
-        let grade: String
-        if score >= 85 {
-            grade = tr("极佳", "Clean")
-        } else if score >= 70 {
-            grade = tr("良好", "Good")
-        } else if score >= 50 {
-            grade = tr("一般", "Moderate")
-        } else {
-            grade = tr("高风险", "Risky")
-        }
-
         let asnLabel = [asnNum, asnOrg].filter { !$0.isEmpty }.joined(separator: " ")
         return IPCleanReport(
             score: score,
-            grade: grade,
+            grade: gradeLabel(for: score),
             ipType: ipType,
             asn: asnLabel,
             riskTags: tags,
             abuserScore: abuserStr
         )
+    }
+
+    private static func gradeLabel(for score: Int) -> String {
+        if score >= 85 { return tr("极佳", "Clean") }
+        if score >= 70 { return tr("良好", "Good") }
+        if score >= 50 { return tr("一般", "Moderate") }
+        return tr("高风险", "Risky")
     }
 
     private static func checkChatGPT(_ session: URLSession) async -> UnlockResult {

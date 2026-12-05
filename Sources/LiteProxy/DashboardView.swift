@@ -191,7 +191,9 @@ struct DashboardView: View {
             }
         }
         .frame(minWidth: 860, minHeight: 580)
+        .preferredColorScheme(store.theme.colorScheme)
         .onAppear {
+            store.theme.applyToApp()
             Task { await store.refreshAll() }
         }
     }

@@ -13,6 +13,7 @@ struct ProfileItem: Identifiable, Hashable, Sendable {
 @MainActor
 final class ProxyStore: ObservableObject {
     @Published var language: AppLanguage = AppLanguage.current
+    @Published var theme: AppTheme = AppTheme.current
     @Published var isRunning = false
     @Published var systemProxyEnabled = false
     @Published var tunEnabled = false
@@ -112,6 +113,7 @@ final class ProxyStore: ObservableObject {
         self.userRules = UserConfigStore.loadRules(from: userRulesURL)
         self.bypassDomains = UserConfigStore.loadBypassDomains(from: bypassDomainsURL)
         self.subscriptions = UserConfigStore.loadSubscriptions(from: subscriptionsURL)
+        self.theme.applyToApp()
     }
 
     func showToast(_ message: String) {
@@ -129,6 +131,12 @@ final class ProxyStore: ObservableObject {
         language = lang
         updateRunningStatus()
         objectWillChange.send()
+    }
+
+    func setTheme(_ newTheme: AppTheme) {
+        UserDefaults.standard.set(newTheme.rawValue, forKey: AppTheme.defaultsKey)
+        theme = newTheme
+        newTheme.applyToApp()
     }
 
     func setShowSpeedInMenuBar(_ show: Bool) {

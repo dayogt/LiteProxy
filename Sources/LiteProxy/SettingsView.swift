@@ -27,6 +27,22 @@ struct SettingsView: View {
                             .frame(width: 220)
                         }
 
+                        HStack {
+                            Text(tr("外观主题", "Appearance"))
+                            Spacer()
+                            Picker("", selection: Binding(
+                                get: { store.theme },
+                                set: { store.setTheme($0) }
+                            )) {
+                                ForEach(AppTheme.allCases) { t in
+                                    Text(t.label).tag(t)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .frame(width: 220)
+                        }
+
                         Toggle(tr("登录 macOS 时自动启动 LiteProxy", "Launch LiteProxy at login"), isOn: Binding(
                             get: { store.launchAtLogin },
                             set: { store.toggleLaunchAtLogin($0) }
