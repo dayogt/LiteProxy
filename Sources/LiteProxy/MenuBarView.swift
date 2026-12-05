@@ -167,40 +167,49 @@ struct MenuBarView: View {
                     .font(.caption)
                 }
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(store.groups) { group in
-                            VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(store.groups) { group in
+                        if group.type == "Selector" {
+                            HStack(spacing: 6) {
                                 Text(group.name)
                                     .font(.caption.bold())
                                     .foregroundStyle(.secondary)
-                                ForEach(group.all, id: \.self) { node in
-                                    Button {
-                                        store.selectNode(group: group.name, node: node)
-                                    } label: {
-                                        HStack {
-                                            Image(systemName: group.now == node ? "checkmark" : "")
-                                                .frame(width: 12)
-                                                .foregroundStyle(Color.accentColor)
-                                            Text(node)
-                                                .lineLimit(1)
-                                            Spacer()
-                                            delayBadge(for: node)
+                                    .lineLimit(1)
+                                    .frame(width: 82, alignment: .leading)
+
+                                Picker("", selection: Binding(
+                                    get: { group.now },
+                                    set: { newNode in
+                                        if newNode != group.now {
+                                            store.selectNode(group: group.name, node: newNode)
                                         }
-                                        .padding(.vertical, 2)
-                                        .padding(.horizontal, 4)
-                                        .background(group.now == node ? Color.accentColor.opacity(0.12) : Color.clear)
-                                        .cornerRadius(4)
-                                        .contentShape(Rectangle())
                                     }
-                                    .buttonStyle(.plain)
-                                    .font(.caption)
+                                )) {
+                                    ForEach(group.all, id: \.self) { node in
+                                        Text(nodeDropdownLabel(node)).tag(node)
+                                    }
                                 }
+                                .pickerStyle(.menu)
+                                .labelsHidden()
+                                .controlSize(.small)
+                            }
+                        } else {
+                            HStack(spacing: 6) {
+                                Text(group.name)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .frame(width: 82, alignment: .leading)
+                                Text(group.now)
+                                    .font(.caption)
+                                    .foregroundStyle(Color.accentColor)
+                                    .lineLimit(1)
+                                Spacer()
+                                delayBadge(for: group.now)
                             }
                         }
                     }
                 }
-                .frame(maxHeight: 150)
             }
 
             // Unlock Test Section
@@ -291,6 +300,13 @@ struct MenuBarView: View {
         }
         .padding(12)
         .frame(width: 310)
+    }
+
+    private func nodeDropdownLabel(_ node: String) -> String {
+        if let ms = store.delays[node] {
+            return ms < 0 ? "\(node) (\(tr("超时", "Timeout")))" : "\(node) (\(ms) ms)"
+        }
+        return node
     }
 
     @ViewBuilder
